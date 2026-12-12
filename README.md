@@ -339,6 +339,9 @@ modelmotion off
 models. If `freeze` is the first command, all other current models remain active.
 Newly opened models are active by default; existing frozen models stay frozen.
 An empty active set prevents rotation/translation; clearing selection has no effect.
+When all movable models are active, including after `modelmotion all`, rotation
+and translation move the camera. Maps that share a coordinate frame on disk
+stay aligned when you rotate or pan the view between opening them.
 
 Mouse and trackpad input work simultaneously and use the same active/frozen model
 set. With the Trimmings startup bindings and ChimeraX's standard middle-button and
@@ -346,9 +349,9 @@ wheel bindings, mouse controls are:
 
 | Mouse input | Behavior |
 | --- | --- |
-| Left drag | Rotate active models together |
-| Middle-button drag | Translate active models in the screen plane |
-| Control + middle-button drag | Translate active models along screen Z |
+| Left drag | Rotate the view or the active subset |
+| Middle-button drag | Pan the view or translate the active subset in the screen plane |
+| Control + middle-button drag | Move the view or active subset along screen Z |
 | Scroll wheel | Keep the existing whole-view zoom binding |
 | Right drag | Keep the Trimmings clipping control |
 | Alt + right drag | Keep the Trimmings contour control |
@@ -359,10 +362,10 @@ movement bindings then use the active set independently of selection.
 
 | Trackpad gesture | Movement |
 | --- | --- |
-| Two-finger swipe | Rotate the active models together |
-| Two-finger twist | Rotate active models around the screen-normal axis |
-| Three-finger swipe | Translate active models in the screen plane |
-| Control + three-finger swipe | Translate active models along screen Z |
+| Two-finger swipe | Rotate the view or the active subset |
+| Two-finger twist | Rotate the view or active subset around the screen-normal axis |
+| Three-finger swipe | Pan the view or translate the active subset in the screen plane |
+| Control + three-finger swipe | Move the view or active subset along screen Z |
 | Pinch | Keep the existing zoom binding |
 
 Trackpad gestures must be enabled in ChimeraX and available to it from macOS.

@@ -571,11 +571,23 @@ def _requested_motion_units(session, models):
     return units
 
 
+def _active_motion_drawings(mode):
+    controller = mode.session._trimmings_model_motion
+    if not controller.enabled:
+        return []
+    models = controller.targets()
+    # An empty list leaves all models frozen. None moves the camera and
+    # preserves model coordinates for later opens.
+    if models and set(models) == _motion_units(mode.session):
+        return None
+    return models
+
+
 def _rotate_motion_models(mode, axis, angle):
     from chimerax.geometry import rotation
 
     models = mode.models()
-    if not models:
+    if models == []:
         return
     scene_axis = mode.camera_position.transform_vector(axis)
     # View.rotate(..., models) substitutes the models' bounds center. Apply
@@ -586,26 +598,38 @@ def _rotate_motion_models(mode, axis, angle):
     mode.view.move(transform, models)
 
 
+def _translate_motion_models(mode, shift):
+    from chimerax.mouse_modes.std_modes import MoveMouseMode
+
+    if mode.models() != []:
+        MoveMouseMode._translate(mode, shift)
+
+
+def _begin_motion_gesture(controller):
+    models = controller.rotate.models()
+    if models is None:
+        return True
+    if not models:
+        return False
+    if not controller.gesture_positions:
+        controller.gesture_positions = {model: model.position for model in models}
+    controller.gesture_timer.start()
+    return True
+
+
 def _active_motion_modes(session, controller):
     from chimerax.mouse_modes.std_modes import RotateMouseMode, TranslateMouseMode
 
     class ActiveModelsMixin:
         icon_file = None
-        _uses_view_pivot = True
-
-        def models(self):
-            return controller.targets() if controller.enabled else []
+        _uses_camera_when_all_active = True
+        models = _active_motion_drawings
+        _rotate = _rotate_motion_models
+        _translate = _translate_motion_models
 
         def mouse_down(self, event):
             controller.finish_gesture()
             super().mouse_down(event)
-
-        def _rotate(self, axis, angle):
-            _rotate_motion_models(self, axis, angle)
-
-        def _translate(self, shift):
-            if self.models():
-                super()._translate(shift)
 
         def touchpad_two_finger_trans(self, event):
             if controller.begin_gesture():
@@ -663,14 +687,7 @@ class _ModelMotion:
         self.active = {model for model in self.active if not model.deleted and model.id is not None}
         return sorted(self.active, key=lambda model: model.id)
 
-    def begin_gesture(self):
-        models = self.targets() if self.enabled else []
-        if not models:
-            return False
-        if not self.gesture_positions:
-            self.gesture_positions = {model: model.position for model in models}
-        self.gesture_timer.start()
-        return True
+    begin_gesture = _begin_motion_gesture
 
     def finish_gesture(self):
         self.gesture_timer.stop()
@@ -756,15 +773,18 @@ def _model_motion_controller(session):
     if controller is None:
         controller = _ModelMotion(session)
         session._trimmings_model_motion = controller
-    elif not getattr(controller.rotate, "_uses_view_pivot", False):
+    elif not getattr(controller.rotate, "_uses_camera_when_all_active", False):
         from types import MethodType
 
         # Update our existing mode instances on reload without losing active
         # models or the original bindings needed by modelmotion off.
         controller.finish_gesture()
+        controller.begin_gesture = MethodType(_begin_motion_gesture, controller)
         for mode in (controller.rotate, controller.rotate_select, controller.translate):
+            mode.models = MethodType(_active_motion_drawings, mode)
             mode._rotate = MethodType(_rotate_motion_models, mode)
-            mode._uses_view_pivot = True
+            mode._translate = MethodType(_translate_motion_models, mode)
+            mode._uses_camera_when_all_active = True
     return controller
 
 
@@ -11309,7 +11329,7 @@ def register_command(logger):
             logger=logger,
         )
     for name, function, synopsis in (
-        ("all", model_motion_all, "Enable interactive movement for all current models"),
+        ("all", model_motion_all, "Activate all models and use whole-view rotation and translation"),
         ("off", model_motion_off, "Restore the mouse and trackpad bindings from before modelmotion"),
         ("status", model_motion_status, "List the models currently active for movement"),
     ):
