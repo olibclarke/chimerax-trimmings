@@ -13,7 +13,7 @@ This repository contains:
 
 ## Installation
 
-1. Download or clone this repository to a permanent folder. Keep its Python files together.
+1. Download or clone this repository to a permanent folder. Keep the Python files and all `shapealign_*` files together.
 2. Edit the first two lines of [chimerax_trimmings.txt](chimerax_trimmings.txt) so the `runscript` paths point to your local copies of the Python scripts.
 3. In ChimeraX on macOS, open `UCSF ChimeraX -> Preferences... -> Startup`.
 4. Paste the contents of [chimerax_trimmings.txt](chimerax_trimmings.txt) into the startup commands box, or source it from a startup file you already maintain.
@@ -85,7 +85,7 @@ Aligns models or maps by shape. The first input moves; `to` stays fixed.
 Use `copy true` to fit a new atomic-model copy and leave the original unchanged.
 
 For small models in large maps, experimental `tiled true` runs the global
-search independently on padded submaps.
+search independently on padded submaps and reports tile progress.
 
 `copies N` finds up to N non-overlapping fitted copies, using confidence weights (pLDDT based)
 to reduce the influence of uncertain loops and termini. 
@@ -93,8 +93,10 @@ to reduce the influence of uncertain loops and termini.
 Optional point/helical `symmetry` fits one seed with implicit-neighbour overlap checks, then expands
 it; the default axis is map Z through the grid center, and `refine_copies true` adds optional local fitting afterward. 
 
-Large map fits use native CPU workers automatically and show tile
-completion progress; `workers 1` selects serial execution.
+On Apple Silicon, ShapeAlign [compares Metal with the optimized CPU](SHAPE_ALIGN.md#performance-and-calibration)
+once and saves separate choices for pose refinement and FFT search.
+It uses the optimized CPU when Metal is unavailable. Run `shapealign status`
+to see the choices or add `backend cpu` to use the CPU for one fit.
 
 The GUI updates between fitting steps; single fits also allow window/Log
 interaction. Changing a fitting input cancels the pending fit.

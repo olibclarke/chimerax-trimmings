@@ -130,7 +130,9 @@ shapealign #2 to #1 radius_refine 30
 
 - `radius_search`: search a sphere in the reference map. Without a value, its
   radius is chosen from the moving model's size.
-- `radius_refine`: refine the existing fit near the center of rotation.
+- `radius_refine`: refine the existing fit near the center of rotation. If the
+  inputs do not overlap there, the moving model stays in place; use
+  `radius_search` to look for a placement instead.
 
 In the default single-model regional search, the model's starting orientation
 gets another chance at the finest scale, either at its current position or
@@ -211,14 +213,6 @@ native refinement objective. `resolution` still controls the final fitting
 scale, independently of the finer-band cutoff.
 The explicit global search is not gated by `fallback_correlation`.
 
-Map searches automatically parallelize sufficiently large batches of candidate
-refinements using ChimeraX's native Python and available CPUs minus one.
-Large FFTs use the same CPU budget. `workers 1` disables parallel work;
-`workers N` sets an explicit maximum, bounded by available CPUs. Small fits stay
-serial automatically to avoid startup overhead. Workers use extra memory and
-temporary disk space for shared numerical arrays; model changes stay in the
-main application.
-
 Tiles are searched sequentially, with `x/y tiles complete` shown throughout
 search and refinement. The search still examines all tiles; there is no early
 exit based on a guessed quality threshold.
@@ -241,6 +235,60 @@ restrict fitting atoms or use coarser settings if needed.
 Inspect results, especially with repeated motifs, uncertain domain placement,
 or weak finer-band agreement. Existing fitted copies are not excluded from a
 new search, so repeated searches can return the same site.
+
+## Performance and calibration
+
+`backend auto` is the default. **If Metal is unavailable, ShapeAlign uses the
+optimized CPU path automatically.** On native Apple Silicon the first eligible
+fit runs a short calibration using synthetic data. Subsequent fits and new
+ChimeraX sessions reuse the saved result.
+
+```chimerax
+shapealign status
+shapealign #2 to #1 backend cpu
+shapealign #2 to #1 backend metal
+shapealign calibrate
+```
+
+- `shapealign status` reports the saved choices, timings and last completed fit.
+  It does not run a benchmark. `shapealign calibrate` explicitly repeats the test
+  and replaces the profile, for example after a major driver change.
+- Calibration checks pose refinement and FFT search separately. Each stage uses
+  Metal only if its results pass the comparison and its warmed time is less
+  than 95% of the CPU time. Actual speed depends on the fit. A single command
+  can use both backends.
+- `backend cpu` bypasses Metal and calibration. `backend metal` requests Metal
+  without timing it. Neither changes the saved choices. Unsupported stages use
+  CPU. If a GPU calculation fails, ShapeAlign retries that stage on CPU and
+  keeps it on CPU for the session.
+- Automatic Metal refinement handles batches of at least four candidate poses
+  with the sum-product objective. Partial atomic fits stay on CPU. The Metal
+  FFT search handles two peaks per orientation on supported grids up to 96
+  samples per padded axis. Larger grids and searches with pose filters use CPU.
+  The search budget and final scoring are unchanged. Floating-point differences
+  can reorder nearly tied poses, particularly at repeated sites. Use
+  `backend cpu` to compare with a CPU-only run.
+
+The local profile lives in `~/Library/Application Support/ChimeraX/ShapeAlign/`.
+It contains the GPU name, CPU architecture and count, calibration revision,
+timings and agreement flags. No models, maps or fitted poses are saved there.
+Each macOS account keeps its own profile. A different hardware configuration,
+calibration revision or missing/invalid profile triggers a new measurement.
+If ChimeraX cannot write the file, it reuses the result for that session only.
+
+The CPU path reuses numerical workers across fits and uses up to the available
+CPU count minus one by default. Workers use extra memory and temporary disk
+space. Model changes stay in ChimeraX. With automatic backend selection,
+`workers 1` runs serially and an explicit positive `workers N` selects CPU with
+at most N workers. Use the default `workers 0` for automatic selection.
+
+Keep `shapealign_backend.py`, `shapealign_metal.py`, `shapealign_metal.metal`,
+`shapealign_cpu.py` and `shapealign_cpu.c` next to `chimerax_trimmings.py`.
+They need no extra startup commands or Python packages. On Apple Silicon with
+Xcode or its command line tools installed, ShapeAlign can build an optional
+NEON gradient library once per source version in
+`~/Library/Caches/ChimeraX/ShapeAlign/`. Without a compiler, the workers use
+ChimeraX's native routines.
 
 ## Prediction confidence
 
@@ -266,8 +314,11 @@ Do not use `plddt` for experimental B-factors.
 | `tiled true` | Search a reference map with bounded, padded translation tiles |
 | `bandpass true map_resolution 2.2` | Rank model/map candidates by finer-band agreement |
 | `extra_starts 8` | Try more starting orientations |
-| `workers 1` | Run serially |
-| `workers 4` | Use four workers |
+| `backend auto` | Use the saved per-stage choices, with CPU fallback (default) |
+| `backend cpu` | Use optimized CPU without probing Metal |
+| `backend metal` | Request Metal for supported stages without calibration |
+| `workers 1` | Run serially on CPU with the default backend |
+| `workers 4` | Use up to four CPU workers with the default backend |
 | `move false` | Report the fit without moving the model |
 | `copy true` | Fit a new atomic-model copy; leave the original unchanged |
 | `copies 6` | Fit up to six confidence-weighted, non-overlapping copies |

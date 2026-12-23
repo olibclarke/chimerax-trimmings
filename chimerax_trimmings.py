@@ -1434,7 +1434,7 @@ def previous_map(session):
     _step_map_visibility(session, -1)
 
 
-# Shape alignment: full implementation lives here, with no sibling-script dependency.
+# Shape alignment. Optional acceleration modules are loaded on demand.
 from contextvars import ContextVar
 from math import pi, sqrt
 
@@ -1579,6 +1579,206 @@ def _shape_map_status(logger, message):
     _shape_checkpoint()
 
 
+# The lightweight CPU path remains available when optional files are absent.
+_SHAPE_GENERATION = object()
+
+
+def _shape_backend(session, reset=False):
+    """Load optional support relative to the runscript, never from sys.path."""
+    import importlib.util
+    from pathlib import Path
+
+    cached = getattr(session, '_trimmings_shape_backend', None)
+    if not reset and cached is not None and cached[0] is _SHAPE_GENERATION:
+        return cached[1]
+    script = globals().get('__file__')
+    path = Path(script).resolve().with_name('shapealign_backend.py') if script else None
+    state = None
+    if path is not None and path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location('_shapealign_backend', path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            state = module.Backend(_shape_available_cpus())
+        except Exception as e:
+            session.logger.warning(f'Using CPU. Could not load ShapeAlign acceleration support. {e}')
+    session._trimmings_shape_backend = (_SHAPE_GENERATION, state)
+    return state
+
+
+def _shape_backend_status(session):
+    """Inspect the saved selection without triggering benchmarks or compilation."""
+    state = _shape_backend(session)
+    session.logger.info(state.description() if state else 'Optimized CPU. Optional Metal support is absent.')
+    if state and state.saved:
+        session.logger.info(f'ShapeAlign calibration file {state.path}')
+    last = getattr(session, '_shapealign_last_backend', None)
+    if last:
+        session.logger.info('Last fit used ' + ', '.join(f'{value} for {key}' for key, value in last.items()) + '.')
+
+
+def _shape_calibrate(session):
+    """Explicitly replace this machine's timing profile."""
+    with _ShapeUI(session):
+        state = _shape_backend(session, reset=True)
+        if state is not None:
+            state.calibrate(session, _shape_measure, force=True)
+        _shape_backend_status(session)
+
+
+def _shape_measure(session, device):
+    """Small deterministic map search and multi-pose refinement. Never use user data."""
+    import numpy as np
+    from statistics import median
+    from time import perf_counter
+    from chimerax.geometry import rotation, translation
+    from chimerax.map_data import ArrayGridData
+
+    rng = np.random.default_rng(27)
+    centers = np.array([[-6., -4., 3.], [4., 2., -5.], [6., -2., 4.], [0., 6., -3.]])
+    cloud = np.vstack([rng.normal(c, 1.4, (80 + i*20, 3)) for i, c in enumerate(centers)])
+    # Asymmetric data avoid equal peaks during the numerical checks.
+    source = _shape_grid(*_shape_points(cloud, .5), 3.)
+    grid = np.pad(source.matrix(), 4)
+    target = ArrayGridData(grid, origin=np.asarray(source.origin) - 4, step=source.step)
+    starts = [translation(rng.uniform(-1, 1, 3)) * rotation(rng.normal(size=3), rng.uniform(-4, 4))
+              for _ in range(24)]
+
+    def refine():
+        rows, _ = _refine_density_grids(source, target, starts, 6000, 'density')
+        return rows
+
+    def fft():
+        return _shape_map_fft_starts(source, target, cloud, cloud + (1., 2., -1.), 'density', 6,
+                                     broad_orientations=0, max_seeds=8)
+
+    def agree(stage, cpu, gpu):
+        if not cpu or len(cpu) != len(gpu):
+            return False
+        if stage == 'fft':
+            return all(np.array_equal(a.matrix, b.matrix) for a, b in zip(cpu, gpu))
+        # Match the same initial poses even if similarly good candidates exchange ranks.
+        reference = {i: (score, pose) for score, pose, i in cpu}
+        for score, pose, i in gpu:
+            if i not in reference:
+                return False
+            value, ref = reference.pop(i)
+            diff = pose.transform_points(centers) - ref.transform_points(centers)
+            if not (abs(value-score) <= .005 and np.max(np.linalg.norm(diff, axis=1)) <= .25):
+                return False
+        return True
+
+    times = {}
+    # A first run inside a batch must not prime the CPU FFT from earlier trials.
+    with _ShapeBatchCache(limit=0), _ShapeMapWorkers(session, 0) as trial:
+        trial.accelerated = True
+        try:
+            for stage, task in (('refine', refine), ('fft', fft)):
+                timings = dict(cpu=[], metal=[])
+                result = {}
+                # First warm both paths, then time both orders.
+                for order in (('cpu', 'metal'), ('metal', 'cpu'), ('cpu', 'metal')):
+                    for kind in order:
+                        _shape_checkpoint()
+                        trial.trial_device = device if kind == 'metal' else None
+                        trial.trial_used = False
+                        t = perf_counter()
+                        result[kind] = task()
+                        timings[kind].append(perf_counter() - t)
+                        if kind == 'metal' and not trial.trial_used:
+                            raise RuntimeError(f'Metal cannot run the {stage} calibration workload')
+                times[stage] = dict(cpu=median(timings['cpu'][1:]), metal=median(timings['metal'][1:]),
+                                    agrees=agree(stage, result['cpu'], result['metal']))
+        finally:
+            # Calibration must not leave idle processes behind on a Metal-only session.
+            trial.close()
+    return times
+
+
+def _shape_metal_step(stage, operation):
+    """Run one complete stage or let the original CPU implementation take it."""
+    from chimerax.core.errors import CancelOperation, UserError
+
+    workers = _SHAPE_MAP_WORKERS.get()
+    if workers is None:
+        return None
+    if hasattr(workers, 'trial_device'):
+        if workers.trial_device is None:
+            return None
+        result = operation(workers.trial_device)
+        workers.trial_used = result is not None
+        return result
+    preference = getattr(workers, 'backend', 'cpu')
+    if preference == 'cpu':
+        return None
+    state = _shape_backend(workers.session)
+    if not state or state.failure is not None:
+        if preference == 'metal':
+            reason = state.failure if state else 'optional support file missing'
+            workers.session.logger.warning(f'Metal unavailable. Using optimized CPU. {reason}')
+        workers.backend = 'cpu'
+        return None
+    try:
+        engine = state.device(workers.session, stage, preference, _shape_measure)
+        if engine is not None:
+            return operation(engine)
+    except (CancelOperation, UserError):
+        # A change to an input must cancel the command, not restart it on CPU.
+        raise
+    except Exception as e:
+        state.disabled.add(stage)
+        workers.session.logger.warning(f'Metal {stage} failed. Retrying this stage on optimized CPU. {e}')
+    return None
+
+
+def _shape_record_backend(stage, metal):
+    workers = _SHAPE_MAP_WORKERS.get()
+    if workers is not None and hasattr(workers, 'methods'):
+        workers.methods.setdefault(stage, set()).add('Metal' if metal else 'CPU')
+
+
+def _shape_parallel_fit(points, weights, field, tf, candidates, denominator, *, steps=240,
+                        minimum=.01, sampling=None):
+    workers = _SHAPE_MAP_WORKERS.get()
+    if workers is None:
+        return None
+    rows = None
+    if len(candidates) >= 4 or getattr(workers, 'backend', None) == 'metal':
+        rows = _shape_metal_step('refine', lambda gpu: gpu.refine(
+            points, weights, field, tf, candidates, denominator, steps=steps, minimum=minimum,
+            sampling=sampling, checkpoint=_shape_checkpoint))
+    _shape_record_backend('refinement', rows is not None)
+    if rows is not None:
+        return rows
+    if sampling is None:
+        return workers.refine(points, weights, field, tf, candidates, denominator)
+    if getattr(workers, 'accelerated', False):
+        return workers.refine(points, weights, field, tf, candidates, denominator,
+                              steps=steps, minimum=minimum, sampling=sampling)
+    return None
+
+
+def _shape_configure(workers, backend):
+    # Explicit CPU counts keep their original semantics in automatic mode.
+    workers.backend = 'cpu' if backend == 'auto' and workers.requested else backend
+    workers.accelerated = workers.requested == 0
+    workers.methods = {}
+
+
+def _shape_report(workers, results):
+    methods = {key: '+'.join(sorted(value)) for key, value in workers.methods.items()}
+    if not methods:
+        methods = {'refinement': 'CPU'}
+    workers.session._shapealign_last_backend = methods
+    used = {v for s in workers.methods.values() for v in s}
+    backend = 'mixed' if len(used) > 1 else 'metal' if 'Metal' in used else 'cpu'
+    for _, stats in results:
+        stats['backend'] = backend
+        stats['backend_stages'] = dict(methods)
+    if workers.backend == 'metal' and 'Metal' not in used:
+        workers.session.logger.info('This fit used CPU because its stages are unsupported on Metal.')
+
+
 def _shape_map_fft_threads(voxels):
     workers = _SHAPE_MAP_WORKERS.get()
     if workers is None or workers.requested == 1 or voxels < 262_144:
@@ -1587,19 +1787,46 @@ def _shape_map_fft_threads(voxels):
     return max(1, cpus - 1) if workers.requested == 0 else min(cpus, workers.requested)
 
 
-def _shape_refine_grid_pose(points, weights, field, xyz_to_ijk, initial, denominator):
-    """One unchanged native optimization, shared by serial and worker paths."""
+def _shape_refine_grid_pose(points, weights, field, xyz_to_ijk, initial, denominator,
+                            *, steps=240, minimum=.01, sampling=None, optimizer=None):
+    """Sum-product refinement. All CPU paths share the native final scoring."""
     import numpy as np
     from chimerax.map_fit.fitmap import locate_maximum, volume_values
 
-    delta, _ = locate_maximum(initial.transform_points(points), weights, field, xyz_to_ijk,
-                              max_steps=240, ijk_step_size_min=.01, ijk_step_size_max=.5, metric='sum product')
+    placed = initial.transform_points(points)
+    delta = optimizer(placed, weights, field, xyz_to_ijk, steps, minimum) if optimizer else None
+    if delta is None:
+        delta, _ = locate_maximum(placed, weights, field, xyz_to_ijk, max_steps=steps,
+                                  ijk_step_size_min=minimum, ijk_step_size_max=.5, metric='sum product')
     pose = delta * initial
     values = volume_values(points, xyz_to_ijk * pose, field)
-    return float(np.dot(weights.astype(np.float64), values)) / denominator, pose
+    score = float(np.dot(weights.astype(np.float64), values))
+    if sampling is not None:
+        score *= sampling
+    return score / denominator, pose
 
 
-def _shape_map_worker_main(directory):
+from functools import lru_cache as _shape_lru_cache
+
+
+@_shape_lru_cache(maxsize=1)
+def _shape_cpu_library():
+    """Optional CPU kernel. A standalone script still uses native CPU workers."""
+    from pathlib import Path
+    import runpy
+    import sys
+
+    if sys.platform == 'darwin':
+        try:
+            helper = Path(__file__).resolve().with_name('shapealign_cpu.py')
+            return runpy.run_path(str(helper))['cached_library']()
+        except Exception:
+            # A missing compiler, optional source, or writable cache is normal.
+            pass
+    return None
+
+
+def _shape_map_worker_main(directory, library='', count=1):
     """Native numerical worker: read-only memory maps in, score/transform out."""
     import json
     from pathlib import Path
@@ -1608,6 +1835,25 @@ def _shape_map_worker_main(directory):
     import numpy as np
     from chimerax.geometry import Place
 
+    fast = None
+    if library:
+        import runpy
+        try:
+            fast = runpy.run_path(str(directory / 'shapealign_cpu.py'))['NativeGradients'](library, count)
+        except Exception:
+            # Library validation may disallow a locally built native kernel.
+            pass
+
+    def optimize(*args):
+        nonlocal fast, used
+        try:
+            motion = fast.refine(*args)
+            used = motion is not None
+            return motion
+        except Exception:
+            fast = None
+            return None
+
     def compute(job):
         root = Path(directory) / job['stage']
         # These mappings die before the result is sent, so the parent can
@@ -1615,12 +1861,16 @@ def _shape_map_worker_main(directory):
         points = np.load(root / 'points.npy', mmap_mode='r', allow_pickle=False)
         weights = np.load(root / 'weights.npy', mmap_mode='r', allow_pickle=False)
         field = np.load(root / 'field.npy', mmap_mode='r', allow_pickle=False)
-        score, pose = _shape_refine_grid_pose(points, weights, field,
-                                             Place(matrix=np.array(job['xyz_to_ijk'])),
-                                             Place(matrix=np.array(job['matrix'])), job['denominator'])
-        return dict(index=job['index'], stage=job['stage'], score=score, matrix=pose.matrix.tolist())
+        score, pose = _shape_refine_grid_pose(
+            points, weights, field, Place(matrix=np.array(job['xyz_to_ijk'])),
+            Place(matrix=np.array(job['matrix'])), job['denominator'],
+            steps=job['steps'], minimum=job['minimum'], sampling=job['sampling'],
+            optimizer=optimize if fast is not None else None)
+        return dict(index=job['index'], stage=job['stage'], score=score,
+                    matrix=pose.matrix.tolist(), neon=used)
 
     for line in sys.stdin:
+        used = False
         job = json.loads(line)
         try:
             result = compute(job)
@@ -1629,28 +1879,26 @@ def _shape_map_worker_main(directory):
         print('SHAPE_MAP:' + json.dumps(result), flush=True)
 
 
-class _ShapeMapWorkers:
-    """Lazy command-scoped native processes; session objects never leave the GUI."""
+class _ShapeWorkerPool:
+    """Only retain subprocesses and their pipes. No session or numerical arrays."""
 
-    def __init__(self, session, requested):
-        self.session, self.requested = session, requested
+    def __init__(self):
         self.processes, self.threads, self.diagnostics = [], [], []
         self.temporary = None
-        self.disabled, self.used = requested == 1, False
 
-    def __enter__(self):
-        self.token = _SHAPE_MAP_WORKERS.set(self)
-        return self
+    def healthy(self):
+        return (bool(self.processes) and all(p.poll() is None for p in self.processes)
+                and all(t.is_alive() for t in self.threads)
+                and self.waiting.empty() and self.completed.empty())
 
-    def __exit__(self, *args):
-        _SHAPE_MAP_WORKERS.reset(self.token)
-        self.close()
-
-    def close(self):
+    def close(self, *_):
+        from contextlib import suppress
         import subprocess
 
-        if hasattr(self, 'stop'):
+        if self.threads:
             self.stop.set()
+        for _ in self.threads:
+            self.waiting.put(None)
         for process in self.processes:
             if process.poll() is None:
                 process.terminate()
@@ -1661,9 +1909,13 @@ class _ShapeMapWorkers:
                 process.kill()
                 process.wait()
         for thread in self.threads:
-            thread.join(timeout=5)
+            if thread.is_alive():
+                thread.join(timeout=5)
         for process in self.processes:
-            process.stdin.close()
+            # A cancellation can interrupt an in-flight write. Do not let
+            # flushing that pipe mask the original exception.
+            with suppress(BrokenPipeError):
+                process.stdin.close()
             process.stdout.close()
         for diagnostic in self.diagnostics:
             diagnostic.close()
@@ -1674,7 +1926,7 @@ class _ShapeMapWorkers:
             self.temporary.cleanup()
             self.temporary = None
 
-    def start(self, count):
+    def start(self, count, library):
         import json
         import os
         from pathlib import Path
@@ -1707,18 +1959,24 @@ class _ShapeMapWorkers:
         self.temporary = tempfile.TemporaryDirectory(prefix='shapealign_maps_')
         self.directory = Path(self.temporary.name)
         copyfile(script, self.directory / 'trimmings.py')
+        if library:
+            try:
+                copyfile(script.with_name('shapealign_cpu.py'), self.directory / 'shapealign_cpu.py')
+            except OSError:
+                library = None
         (self.directory / 'path.json').write_text(json.dumps([os.path.abspath(p) for p in sys.path]))
         bootstrap = ('import json, pathlib, runpy, sys; root=pathlib.Path(sys.argv[1]); '
                      'sys.path[:]=json.loads((root/"path.json").read_text()); '
-                     'runpy.run_path(str(root/"trimmings.py"))["_shape_map_worker_main"](root)')
+                     'runpy.run_path(str(root/"trimmings.py"))["_shape_map_worker_main"]'
+                     '(root, sys.argv[2], int(sys.argv[3]))')
 
         def exchange(process, diagnostic):
             try:
-                while not self.stop.is_set():
-                    try:
-                        job = self.waiting.get(timeout=.1)
-                    except queue.Empty:
-                        continue
+                while True:
+                    # Block without polling while a persistent worker is idle.
+                    job = self.waiting.get()
+                    if job is None or self.stop.is_set():
+                        return
                     process.stdin.write(json.dumps(job) + '\n')
                     process.stdin.flush()
                     while True:
@@ -1733,13 +1991,17 @@ class _ShapeMapWorkers:
                             self.completed.put(result)
                             break
             except Exception as error:
-                details = Path(diagnostic).read_text(errors='replace')[-4000:]
-                self.completed.put(dict(error=str(error) + ('\n' + details if details else '')))
+                try:
+                    details = Path(diagnostic).read_text(errors='replace')[-4000:]
+                except OSError:
+                    details = ''
+                self.completed.put(dict(transport_error=str(error) + ('\n' + details if details else '')))
 
         for number in range(count):
             diagnostic = (self.directory / f'worker_{number}.log').open('w+')
             self.diagnostics.append(diagnostic)
-            process = subprocess.Popen([executable, '-u', '-c', bootstrap, str(self.directory)],
+            process = subprocess.Popen([executable, '-u', '-c', bootstrap, str(self.directory),
+                                        library or '', str(count)],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostic,
                                        text=True, encoding='utf-8', env=environment,
                                        **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}))
@@ -1748,7 +2010,110 @@ class _ShapeMapWorkers:
             self.threads.append(thread)
             thread.start()
 
-    def refine(self, points, weights, field, xyz_to_ijk, candidates, denominator):
+
+def _shape_close_cpu_pool(session):
+    """Retire workers belonging to a previous runscript version, if any."""
+    entry = getattr(session, '_shapealign_cpu_pool', None)
+    if entry is not None:
+        del session._shapealign_cpu_pool
+        pool, on_quit, cleanup = entry
+        on_quit.remove()
+        cleanup()
+
+
+if 'session' in globals():
+    _shape_close_cpu_pool(session)
+
+
+class _ShapeMapWorkers:
+    """Per-command dispatch, with optional session-scoped CPU process reuse."""
+
+    def __init__(self, session, requested):
+        self.session, self.requested = session, requested
+        self.accelerated = self.neon = self.used = False
+        self.disabled = requested == 1
+        self._pool = _ShapeWorkerPool()
+
+    @property
+    def processes(self):
+        return self._pool.processes
+
+    @property
+    def threads(self):
+        return self._pool.threads
+
+    @property
+    def directory(self):
+        return self._pool.directory
+
+    def __enter__(self):
+        self.token = _SHAPE_MAP_WORKERS.set(self)
+        return self
+
+    def __exit__(self, *args):
+        _SHAPE_MAP_WORKERS.reset(self.token)
+        if not self.accelerated:
+            self.close()
+
+    def close(self):
+        self._pool.close()
+
+    def start(self, count):
+        if self.accelerated:
+            import weakref
+            entry = getattr(self.session, '_shapealign_cpu_pool', None)
+            if entry is not None and not isinstance(entry[0], _ShapeWorkerPool):
+                _shape_close_cpu_pool(self.session)
+                entry = None
+            if entry is None:
+                pool = self._pool
+                handler = self.session.triggers.add_handler('app quit', pool.close)
+                self.session._shapealign_cpu_pool = pool, handler, weakref.finalize(self.session, pool.close)
+            else:
+                self._pool = entry[0]
+                if len(self.processes) == count and self._pool.healthy():
+                    return
+                self.close()
+        self._pool.start(count, _shape_cpu_library() if self.accelerated else None)
+
+    def refine(self, points, weights, field, xyz_to_ijk, candidates, denominator,
+               *, steps=240, minimum=.01, sampling=None):
+        from chimerax.core.errors import UserError
+
+        if self.disabled or len(candidates) < 2:
+            return None
+        if not self.accelerated and self.requested == 0 and len(points) * len(candidates) < _SHAPE_PARALLEL_MAP_WORK:
+            return None
+        count = _shape_worker_count(self.requested, len(candidates))
+        if count < 2:
+            return None
+        if not self._pool.healthy():
+            if self.processes:
+                self.close()
+            try:
+                self.start(count)
+            except (OSError, UserError, RuntimeError) as error:
+                self.close()
+                if self.requested != 0:
+                    raise
+                self.disabled = True
+                self.session.logger.warning(f'Parallel map refinement unavailable; continuing serially. {error}')
+                return None
+        try:
+            results = self._dispatch(points, weights, field, xyz_to_ijk, candidates,
+                                     denominator, steps, minimum, sampling)
+        except OSError as error:
+            self.close()
+            if not self.accelerated or self.requested != 0:
+                raise UserError(f'Parallel refinement failed. {error}') from error
+            self.disabled, self.used = True, False
+            self.session.logger.warning(f'CPU workers unavailable. Retrying serially. {error}')
+            return None
+        self.used = True
+        return results
+
+    def _dispatch(self, points, weights, field, xyz_to_ijk, candidates,
+                  denominator, steps, minimum, sampling):
         import queue
         import tempfile
         import numpy as np
@@ -1757,45 +2122,35 @@ class _ShapeMapWorkers:
         from chimerax.core.errors import UserError
         from chimerax.geometry import Place
 
-        if self.disabled or len(candidates) < 2:
-            return None
-        if self.requested == 0 and len(points) * len(candidates) < _SHAPE_PARALLEL_MAP_WORK:
-            return None
-        count = _shape_worker_count(self.requested, len(candidates))
-        if count < 2:
-            return None
-        if not self.processes:
-            try:
-                self.start(count)
-            except (OSError, UserError) as error:
-                self.close()
-                if self.requested != 0:
-                    raise
-                self.disabled = True
-                self.session.logger.warning(f'Parallel map refinement unavailable; continuing serially. {error}')
-                return None
-        self.used = True
         with tempfile.TemporaryDirectory(prefix='stage_', dir=self.directory) as temporary:
             directory = Path(temporary)
             for name, value in (('points', points), ('weights', weights), ('field', field)):
                 np.save(directory / f'{name}.npy', value, allow_pickle=False)
             results = [None] * len(candidates)
-            for index, initial in enumerate(candidates):
-                self.waiting.put(dict(index=index, stage=directory.name, matrix=initial.matrix.tolist(),
-                                      xyz_to_ijk=xyz_to_ijk.matrix.tolist(), denominator=denominator))
             completed, next_report = 0, 0.
             try:
+                for index, initial in enumerate(candidates):
+                    self._pool.waiting.put(dict(index=index, stage=directory.name, matrix=initial.matrix.tolist(),
+                                                xyz_to_ijk=xyz_to_ijk.matrix.tolist(), denominator=float(denominator),
+                                                steps=steps, minimum=minimum, sampling=sampling))
                 while completed < len(candidates):
                     if perf_counter() >= next_report:
-                        _shape_map_status(self.session.logger, f'Map refinement: {completed}/{len(candidates)} starts '
+                        _shape_map_status(self.session.logger, f'Pose refinement: {completed}/{len(candidates)} starts '
                                            f'({len(self.processes)} workers)...')
                         next_report = perf_counter() + .1
                     try:
-                        result = self.completed.get(timeout=.1)
+                        result = self._pool.completed.get(timeout=.1)
                     except queue.Empty:
+                        if not self.processes:
+                            raise UserError('Refinement cancelled during shutdown.')
+                        if any(not t.is_alive() for t in self.threads):
+                            raise OSError('A numerical worker stopped responding.')
                         continue
+                    if 'transport_error' in result:
+                        raise OSError(result['transport_error'])
                     if 'error' in result:
                         raise UserError('Native map refinement failed; no fit was applied.\n' + result['error'])
+                    self.neon |= result['neon']
                     pose = Place(matrix=np.array(result['matrix'], dtype=float))
                     if not np.isfinite(pose.matrix).all() or not np.isfinite(result['score']):
                         raise UserError('A native map worker returned a nonfinite result; no fit was applied.')
@@ -1941,6 +2296,12 @@ def _shape_effective_count(xyz, weights=None):
         return len(xyz)
     scaled = weights / weights.max()
     return float(scaled.sum() ** 2 / np.dot(scaled, scaled))
+
+
+def _shape_use_partial(moving_count, reference_count, partial):
+    if partial is not None:
+        return partial
+    return min(moving_count, reference_count) / max(moving_count, reference_count) < _PARTIAL_SIZE_RATIO
 
 
 def _shape_weighted_atoms(atoms, xyz, mode):
@@ -2466,6 +2827,13 @@ def _refine_shape_level(moving, reference, blur, candidates, max_points,
         denominator = sqrt(moving_energy * reference_energy)
     else:
         denominator = sqrt(mnorm * reference_energy)
+    if not partial:
+        rows = _shape_parallel_fit(points, weights, rmatrix, rg.xyz_to_ijk_transform, candidates,
+                                   denominator, steps=160 if coarse else 240, minimum=.02, sampling=sampling)
+        if rows is not None:
+            return rows, points
+    else:
+        _shape_record_backend('refinement', False)
     results = []
     for seed_index, initial in enumerate(candidates):
         _shape_checkpoint()
@@ -2626,8 +2994,7 @@ def fit_shape_points(moving, reference, resolution=None, max_points=12000,
     reference = np.asarray(reference, dtype=np.float64)
     moving_count = _shape_effective_count(moving, moving_weights)
     reference_count = _shape_effective_count(reference, reference_weights)
-    use_partial = not local and (partial is True or (partial is None and
-        min(moving_count, reference_count) / max(moving_count, reference_count) < _PARTIAL_SIZE_RATIO))
+    use_partial = not local and _shape_use_partial(moving_count, reference_count, partial)
     if use_partial and moving_count > reference_count:
         # Always fit the smaller template into the larger target. Invert the
         # result, not the user-visible choice of which model is allowed to move.
@@ -2916,6 +3283,8 @@ def _prepare_shape_atomic_fit(session, atoms, to, resolution=None, max_points=12
 def _compute_shape_atomic_fit(data, logger):
     """Numerical work only: no session, atom, model, or GUI objects are required."""
     from time import perf_counter
+    from math import isfinite
+    from chimerax.core.errors import UserError
     from chimerax.geometry import Place
 
     fitting_started = perf_counter()
@@ -2933,6 +3302,9 @@ def _compute_shape_atomic_fit(data, logger):
         partial=partial, fallback_correlation=fallback_correlation, objective=objective,
         moving_weights=source_weights, reference_weights=reference_weights,
     )
+    if radius is not None and (not isfinite(stats["score"]) or stats["score"] <= 0):
+        raise UserError("No positive shape overlap in the CoFR region. Bring the models closer "
+                        "or omit radius_refine to search globally. Models unchanged.")
     if (objective == "density" and radius is None and partial is not False and stats["partial"] and
             stats["score"] < min(_CHAIN_BACKUP_CORRELATION, fallback_correlation)):
         local_transform = _chain_shape_backup(
@@ -3411,9 +3783,21 @@ def _shape_align_atomic_models(session, atoms, to, resolution=None, max_points=1
     started = perf_counter()
     if worker_count > 1:
         prepared = [_prepare_shape_atomic_fit(session, selected, to, **options) for _, selected in ordered]
-        session.logger.info(f"Shape alignment: fitting {len(prepared)} atomic models with {worker_count} workers.")
         with _ShapeMapInputGuard((*atoms.by_structure, *to.by_structure)) as guard:
-            computed = _shape_atomic_workers(session, prepared, worker_count)
+            # Only the main process owns the Metal queue. Keep model-level
+            # CPU parallelism for batches that all use the partial objective.
+            whole = radius is not None or objective == 'gradient' or any(
+                not _shape_use_partial(_shape_effective_count(item['source_xyz'], item['source_weights']),
+                                       _shape_effective_count(item['reference_xyz'], item['reference_weights']),
+                                       partial) for item in prepared)
+            if whole and _shape_metal_step('refine', lambda gpu: True):
+                worker_count = 1
+                with _ShapeBatchCache():
+                    computed = [_compute_shape_atomic_fit(_shape_atomic_snapshot(item), session.logger)
+                                for item in prepared]
+            else:
+                session.logger.info(f"Shape alignment: fitting {len(prepared)} atomic models with {worker_count} workers.")
+                computed = _shape_atomic_workers(session, prepared, worker_count)
             guard.validate()
         for item in prepared:
             _validate_shape_atomic_snapshot(item)
@@ -3497,7 +3881,26 @@ def _resample_shape_density(grid, origin, size, step, pose=None):
     transform = grid.xyz_to_ijk_transform
     if pose is not None:
         transform = transform * pose.inverse()
-    nx, ny, _ = size
+    nx, ny, nz = map(int, size)
+    if matrix.size and max(size) <= 65536:
+        # Build each coordinate once, with the same float32 rounding as the
+        # flat-index path. Reuse a bounded buffer of complete rows.
+        axes = np.repeat(np.arange(max(size), dtype=np.float32)[:, None], 3, axis=1)
+        axes *= step
+        axes += origin
+        count = min(ny * nz, 65536 // nx)
+        points = np.empty((count, nx, 3), dtype=np.float32)
+        points[:, :, 0] = axes[:nx, 0]
+        for start in range(0, ny * nz, count):
+            _shape_checkpoint()
+            stop = min(start + count, ny * nz)
+            k, j = np.divmod(np.arange(start, stop), ny)
+            rows = points[:stop - start]
+            rows[:, :, 1] = axes[j, None, 1]
+            rows[:, :, 2] = axes[k, None, 2]
+            matrix.ravel()[start * nx:stop * nx] = volume_values(rows.reshape(-1, 3), transform, grid.matrix())
+        return matrix
+    # Extremely elongated grids can have axes longer than a whole chunk.
     for start in range(0, matrix.size, 65536):
         _shape_checkpoint()
         indices = np.arange(start, min(start + 65536, matrix.size))
@@ -3581,6 +3984,128 @@ def _shape_log_padding(session, value, role):
                             "The displayed map is unchanged.")
 
 
+def _shape_read_box(data, lower, upper, *, copy=False):
+    """Read an XYZ subregion. Leave mutable grids and all cache handling to ChimeraX."""
+    import os
+    import numpy as np
+    from chimerax.core.errors import UserError
+
+    origin, size = tuple(map(int, lower)), tuple(map(int, upper - lower))
+
+    def native():
+        matrix = data.matrix(origin, size)
+        return matrix.copy() if copy else matrix
+
+    if not hasattr(data, 'mrc_data') or getattr(data, 'writable', True) or data.data_cache is not None:
+        return native()
+    try:
+        from chimerax.map_data.mrc.mrc_grid import MRCGrid
+        from chimerax.map_data.ccp4.ccp4_grid import CCP4Grid
+    except ImportError:
+        return native()
+    if type(data) not in (MRCGrid, CCP4Grid) or 'matrix' in vars(data) or 'read_matrix' in vars(data):
+        return native()
+    mrc = data.mrc_data
+    x, y, z = origin
+    nx, ny, nz = size
+    sx, sy, sz = map(int, data.size)
+    # ChimeraX reads uncached subregions one row at a time. Group rows only
+    # for ordinary native-endian XYZ files, limiting scratch to 1 MiB and
+    # extra I/O to at most one additional byte per requested byte.
+    if (mrc.swap_bytes or mrc.element_type != np.float32 or tuple(mrc.crs_to_ijk) != (0, 1, 2)
+            or data.value_type != mrc.element_type or 'read_matrix' in vars(mrc)
+            or tuple(mrc.matrix_size) != data.size or size == data.size or sx > 2 * nx
+            or sx * ny > 262144 or min(origin) < 0 or min(size) < 1
+            or x + nx > sx or y + ny > sy or z + nz > sz):
+        return native()
+    try:
+        stream = open(mrc.path, 'rb')
+    except OSError:
+        return native()  # Preserve ChimeraX's moved/deleted file diagnostics.
+    with stream:
+        before = os.fstat(stream.fileno())
+        matrix = np.empty((nz, ny, nx), np.float32)
+        rows = np.empty((ny, sx), np.float32) if nx != sx else None
+        for k, plane in enumerate(matrix):
+            _shape_checkpoint()
+            stream.seek(mrc.data_offset + ((z + k) * sy + y) * sx * matrix.itemsize)
+            buf = plane if rows is None else rows
+            if stream.readinto(buf) != buf.nbytes:
+                raise UserError(f"Could not read the full density region from {mrc.path}.")
+            if rows is not None:
+                plane[:] = rows[:, x:x + nx]
+        after = os.fstat(stream.fileno())
+        if before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+            raise UserError(f"Density file changed while reading {mrc.path}.")
+        return matrix
+
+
+def _shape_mask_sphere(matrix, transform, center, radius):
+    """Mask a private crop in physical coordinates, including points on the sphere."""
+    import numpy as np
+
+    _, ny, nx = matrix.shape
+    axes = transform.matrix[:, :3]
+    if (np.array_equal(axes, np.diag(np.diag(axes))) and
+            max(matrix.shape) <= 65536 and nx * ny <= 262144):
+        # On an axis-aligned grid the three contributions are independent.
+        # Keep the original square root for comparisons at the boundary.
+        ijk = np.repeat(np.arange(max(matrix.shape), dtype=float)[:, None], 3, axis=1)
+        squares = (transform.transform_points(ijk) - center) ** 2
+        xy = squares[None, :nx, 0] + squares[:ny, None, 1]
+        distance = np.empty_like(xy)
+        for k, plane in enumerate(matrix):
+            _shape_checkpoint()
+            np.add(xy, squares[k, 2], out=distance)
+            np.sqrt(distance, out=distance)
+            plane[distance > radius] = 0
+        return
+    # Skew and rotated grids require the full affine transform.
+    for start in range(0, matrix.size, 65536):
+        _shape_checkpoint()
+        stop = min(start + 65536, matrix.size)
+        k, rem = np.divmod(np.arange(start, stop), nx * ny)
+        j, i = np.divmod(rem, nx)
+        points = transform.transform_points(np.column_stack((i, j, k)).astype(float))
+        outside = np.linalg.norm(points - center, axis=1) > radius
+        matrix[k[outside], j[outside], i[outside]] = 0
+
+
+def _shape_bin_density(work, factors):
+    """Cell averages in float64, with zero extension of the last partial bin."""
+    import numpy as np
+
+    if max(factors) == 1:
+        return work.astype(np.float64, copy=True)  # Caller normalizes in place.
+    for axis in np.argsort(factors[::-1])[::-1]:
+        factor = int(factors[2 - axis])
+        if factor == 1:
+            continue
+        _shape_checkpoint()
+        length = work.shape[axis]
+        if factor > 8 or factor > length:
+            work = np.add.reduceat(work, np.arange(0, length, factor), axis=axis, dtype=np.float64)
+        else:
+            # Vectorize over the full bins instead of reducing each one
+            # separately. Match reduceat's addition order, first item last.
+            full, remainder = divmod(length, factor)
+            stop = full * factor
+            shape = list(work.shape)
+            shape[axis] = full + bool(remainder)
+            out = np.empty(shape, dtype=np.float64)
+            src, dst = np.moveaxis(work, axis, 0), np.moveaxis(out, axis, 0)
+            dst[:full] = src[1:stop:factor]
+            for offset in range(2, factor):
+                dst[:full] += src[offset:stop:factor]
+            dst[:full] += src[:stop:factor]
+            if remainder:
+                dst[-1] = np.add.reduceat(src[stop:], [0], axis=0, dtype=np.float64)[0]
+            work = out
+            del src, dst
+        work /= factor
+    return work
+
+
 class _ShapeDensityInput:
     """A selected atomic density or padding-trimmed map, in the owner's local frame."""
 
@@ -3633,16 +4158,12 @@ class _ShapeDensityInput:
                                 f"Set a smaller explicit radius, e.g. radius_search {example:g} "
                                 f"(or radius_refine {example:g} for local refinement). "
                                 "A bare radius_search chooses the radius automatically.")
-            matrix = data.matrix(tuple(lower), tuple(upper - lower)).copy()
+            matrix = _shape_read_box(data, lower, upper, copy=True)
             if matrix.ndim != 3:
                 raise UserError("shapealign requires scalar three-dimensional density, not color/vector maps.")
             origin = data.ijk_to_xyz_transform * lower
             data = ArrayGridData(matrix, origin, data.step, data.cell_angles, data.rotation)
-            for k, plane in enumerate(matrix):
-                j, i = np.indices(plane.shape)
-                points = np.column_stack((i.ravel(), j.ravel(), np.full(plane.size, k))).astype(float)
-                points = data.ijk_to_xyz_transform.transform_points(points)
-                plane[np.linalg.norm(points - local_center, axis=1).reshape(plane.shape) > radius] = 0
+            _shape_mask_sphere(matrix, data.ijk_to_xyz_transform, local_center, radius)
         else:
             matrix = data.full_matrix()
         if matrix.ndim != 3:
@@ -3672,6 +4193,7 @@ class _ShapeDensityInput:
         lower, upper = np.array(matrix.shape[::-1]), np.zeros(3, dtype=int)
         i, j = np.arange(matrix.shape[2], dtype=float), np.arange(matrix.shape[1], dtype=float)
         for k, plane in enumerate(matrix):
+            _shape_checkpoint()
             weights = (plane.astype(np.float64) / peak) ** 2
             total = weights.sum()
             if total == 0:
@@ -3734,19 +4256,12 @@ class _ShapeDensityInput:
             padded_size = shape + 2 * halo
             if np.prod(padded_size) > _MAX_GRID_VOXELS:
                 raise UserError("The map fitting grid is too large; use a coarser resolution or smaller CoFR region.")
-            bounds = self.data.ijk_to_xyz_transform.transform_points(np.array([
-                (i, j, k) for i in (self.lower[0], self.upper[0])
-                for j in (self.lower[1], self.upper[1]) for k in (self.lower[2], self.upper[2])], dtype=float))
+            origin, size = _shape_map_cartesian_bounds(self, resolution)
             step = resolution / 3
-            origin = bounds.min(axis=0) - self.center - 4 * sigma
-            size = np.ceil((bounds.max(axis=0) - self.center + 4 * sigma - origin) / step).astype(int) + 1
             if np.prod(size) > _MAX_GRID_VOXELS:
                 raise UserError("The Cartesian map fitting grid is too large; use a coarser resolution.")
             work = self.matrix[tuple(slice(a, b + 1) for a, b in zip(self.lower[::-1], self.upper[::-1]))]
-            for axis in np.argsort(factors[::-1])[::-1]:
-                factor = int(factors[2 - axis])
-                work = np.add.reduceat(work, np.arange(0, work.shape[axis], factor), axis=axis, dtype=np.float64)
-                work /= factor
+            work = _shape_bin_density(work, factors)
             work /= self.peak
             work = np.pad(work.astype(np.float32), tuple((int(v), int(v)) for v in halo[::-1]))
             # Physical isotropic Gaussian filtering also handles non-orthogonal
@@ -3831,7 +4346,7 @@ def _shape_density_samples(grid, maximum):
     return points, weights.astype(np.float32)
 
 
-def _refine_density_grids(source, target, candidates, maximum, objective, *, fine_seeds=()):
+def _refine_density_grids(source, target, candidates, maximum, objective, *, fine_seeds=(), scout=False):
     import numpy as np
 
     points, weights = _shape_density_samples(source, maximum)
@@ -3841,10 +4356,23 @@ def _refine_density_grids(source, target, candidates, maximum, objective, *, fin
     else:
         first = np.einsum("ijk,ijk->", source.matrix(), source.matrix(), dtype=np.float64)
     denominator = sqrt(first * second)
-    workers = _SHAPE_MAP_WORKERS.get()
     xyz_to_ijk = target.xyz_to_ijk_transform
-    results = (None if workers is None else
-               workers.refine(points, weights, field, xyz_to_ijk, candidates, denominator))
+    if scout and len(candidates) > 16:
+        from chimerax.map_fit.fitmap import locate_maximum, volume_values
+
+        weights64 = weights.astype(np.float64)
+        ranked = []
+        for initial in candidates:
+            _shape_checkpoint()
+            delta, _ = locate_maximum(initial.transform_points(points), weights, field, xyz_to_ijk,
+                                      max_steps=64, ijk_step_size_min=.03, ijk_step_size_max=.5,
+                                      metric="sum product")
+            pose = delta * initial
+            score = float(np.dot(weights64, volume_values(points, xyz_to_ijk * pose, field)))
+            ranked.append((score, pose))
+        probes = points[np.linspace(0, len(points) - 1, min(24, len(points)), dtype=int)]
+        candidates = [pose for _, pose in _shape_keep_map_poses(ranked, probes, .5, maximum=16)]
+    results = _shape_parallel_fit(points, weights, field, xyz_to_ijk, candidates, denominator)
     if results is None:
         results = []
         for index, initial in enumerate(candidates):
@@ -3902,33 +4430,49 @@ def _shape_map_fft_starts(source, target, source_landmarks, target_landmarks, ob
         _, first = _gradient_density_field(source)
     else:
         first = np.sum(source.matrix().astype(float) ** 2)
-    fft_threads = _shape_map_fft_threads(int(np.prod(fft_shape)))
-    target_fft = _shape_reference_fft(target, field, fft_shape, objective, workers=fft_threads)
+    starts = _shape_starts(source_landmarks, target_landmarks, broad_orientations + extra_starts)
+    rotations = [Place(matrix=np.column_stack((p.matrix[:, :3], np.zeros(3)))) for p in starts]
+    distance = max(2, int(max(radius / 3, site_distance or 0) / step))
+    maxima = None
+    if (valid_pose is None and peaks_per_orientation == 2 and side < 64
+            and max(field.shape) + half <= 96):
+        maxima = _shape_metal_step('fft', lambda gpu: gpu.peaks(
+            source, origin, step, side, rotations, field, sqrt(first * second), distance,
+            checkpoint=_shape_checkpoint))
+    _shape_record_backend('FFT', maxima is not None)
     peaks = []
-    for initial in _shape_starts(source_landmarks, target_landmarks, broad_orientations + extra_starts):
-        _shape_checkpoint()
-        rotation = Place(matrix=np.column_stack((initial.matrix[:, :3], np.zeros(3))))
-        density = _resample_shape_density(source, origin, (side,) * 3, step, rotation)
-        cross = irfftn(target_fft * rfftn(density[::-1, ::-1, ::-1], fft_shape, workers=fft_threads),
-                        fft_shape, workers=fft_threads) / sqrt(first * second)
-        # argmax otherwise copies this strided FFT slice for every peak.
-        view = cross[half:half + field.shape[0], half:half + field.shape[1], half:half + field.shape[2]].copy()
-        accepted = 0
-        for _ in range(peaks_per_orientation if valid_pose is None else view.size):
-            k, j, i = np.unravel_index(np.argmax(view), view.shape)
-            value = float(view[k, j, i])
-            if not np.isfinite(value):
-                break
-            center = target.ijk_to_xyz_transform * np.array((i, j, k), dtype=float)
-            pose = Place(matrix=np.column_stack((rotation.matrix[:, :3], center)))
-            if valid_pose is None or valid_pose(pose):
-                peaks.append((value, pose))
-                accepted += 1
-            distance = max(2, int(max(radius / 3, site_distance or 0) / step))
-            view[max(0, k-distance):k+distance+1, max(0, j-distance):j+distance+1,
-                 max(0, i-distance):i+distance+1] = -np.inf
-            if accepted == peaks_per_orientation:
-                break
+    if maxima is not None:
+        values, indices = maxima
+        xyz = np.array(np.unravel_index(indices.ravel(), field.shape)[::-1], float).T
+        centers = target.ijk_to_xyz_transform.transform_points(xyz)
+        for i, (value, center) in enumerate(zip(values.ravel(), centers)):
+            pose = Place(matrix=np.column_stack((rotations[i // 2].matrix[:, :3], center)))
+            peaks.append((float(value), pose))
+    else:
+        fft_threads = _shape_map_fft_threads(int(np.prod(fft_shape)))
+        target_fft = _shape_reference_fft(target, field, fft_shape, objective, workers=fft_threads)
+        for rotation in rotations:
+            _shape_checkpoint()
+            density = _resample_shape_density(source, origin, (side,) * 3, step, rotation)
+            cross = irfftn(target_fft * rfftn(density[::-1, ::-1, ::-1], fft_shape, workers=fft_threads),
+                            fft_shape, workers=fft_threads) / sqrt(first * second)
+            # argmax otherwise copies this strided FFT slice for every peak.
+            view = cross[half:half + field.shape[0], half:half + field.shape[1], half:half + field.shape[2]].copy()
+            accepted = 0
+            for _ in range(peaks_per_orientation if valid_pose is None else view.size):
+                k, j, i = np.unravel_index(np.argmax(view), view.shape)
+                value = float(view[k, j, i])
+                if not np.isfinite(value):
+                    break
+                center = target.ijk_to_xyz_transform * np.array((i, j, k), dtype=float)
+                pose = Place(matrix=np.column_stack((rotation.matrix[:, :3], center)))
+                if valid_pose is None or valid_pose(pose):
+                    peaks.append((value, pose))
+                    accepted += 1
+                view[max(0, k-distance):k+distance+1, max(0, j-distance):j+distance+1,
+                     max(0, i-distance):i+distance+1] = -np.inf
+                if accepted == peaks_per_orientation:
+                    break
     peaks.sort(key=lambda item: item[0], reverse=True)
     kept, sites = [], []
     probes = _shape_grid_corners(source)
@@ -4006,7 +4550,7 @@ def _shape_map_box(target, points, pad, resolution=None):
     if np.any(hi <= lo):
         return None
     if target.matrix is None:
-        matrix = target.data.matrix(tuple(lo), tuple(hi - lo))
+        matrix = _shape_read_box(target.data, lo, hi)
     else:
         matrix = target.matrix[tuple(slice(a, b) for a, b in zip(lo[::-1], hi[::-1]))]
     if not np.any(matrix):
@@ -4033,9 +4577,22 @@ def _shape_map_contains(target, points):
     return np.all((ijk >= 0) & (ijk <= np.array(data.size) - 1), axis=1)
 
 
+def _shape_map_cartesian_bounds(region, resolution):
+    """Geometry of the Cartesian fitting grid, without calculating density."""
+    from itertools import product
+    import numpy as np
+
+    sigma = resolution / (pi * sqrt(2))
+    corners = region.data.ijk_to_xyz_transform.transform_points(
+        np.array(list(product(*zip(region.lower, region.upper))), dtype=float))
+    origin = corners.min(axis=0) - region.center - 4 * sigma
+    size = np.ceil((corners.max(axis=0) - region.center + 4 * sigma - origin) /
+                   (resolution / 3)).astype(int) + 1
+    return origin, size
+
+
 def _shape_map_grid_voxels(region, resolution):
     """Preflight the original map filter and Cartesian grid without allocating."""
-    from itertools import product
     import numpy as np
 
     affine = region.data.ijk_to_xyz_transform.matrix[:, :3]
@@ -4044,9 +4601,7 @@ def _shape_map_grid_voxels(region, resolution):
     sigma = resolution / (pi * sqrt(2))
     inverse = np.linalg.inv(affine @ np.diag(factors))
     halo = np.ceil(4 * sigma * np.linalg.norm(inverse, axis=1)).astype(int) + 1
-    corners = np.array(list(product(*zip(region.lower, region.upper))), dtype=float)
-    corners = region.data.ijk_to_xyz_transform.transform_points(corners)
-    cartesian = np.ceil((np.ptp(corners, axis=0) + 8 * sigma) / (resolution / 3)).astype(int) + 1
+    _, cartesian = _shape_map_cartesian_bounds(region, resolution)
     return max(int(np.prod(shape + 2 * halo)), int(np.prod(cartesian)))
 
 
@@ -4061,7 +4616,7 @@ def _shape_map_fft_voxels(source, target):
         source, target, radius = target, source, target_radius
     side = int(np.ceil(2 * radius / source.step[0])) + 1
     side += 1 - side % 2
-    return int(np.prod([next_fast_len(n + side - 1) for n in target.matrix().shape]))
+    return int(np.prod([next_fast_len(n + side - 1) for n in target.size]))
 
 
 def _shape_submap_input(target, lower, upper, padding):
@@ -4092,6 +4647,7 @@ def _shape_map_tiles(source, target, levels, tile_size=None):
     from itertools import product
     import numpy as np
     from chimerax.core.errors import UserError
+    from chimerax.map_data import GridData
 
     bounds = _shape_grid_corners(target.data) - target.center
     lower, upper = bounds.min(axis=0), bounds.max(axis=0)
@@ -4112,7 +4668,9 @@ def _shape_map_tiles(source, target, levels, tile_size=None):
             if any(_shape_map_grid_voxels(region, level) > _MAX_GRID_VOXELS for level in levels):
                 fits = False
                 break
-            voxels = _shape_map_fft_voxels(source_grid, region.grid(levels[0]))
+            origin, size = _shape_map_cartesian_bounds(region, levels[0])
+            geometry_grid = GridData(tuple(size), np.float32, origin, (levels[0] / 3,) * 3)
+            voxels = _shape_map_fft_voxels(source_grid, geometry_grid)
             largest_fft = max(largest_fft, voxels)
             if voxels > _MAX_PARTIAL_FFT_VOXELS:
                 fits = False
@@ -4980,6 +5538,10 @@ def _fit_shape_density_inputs(source, target, options, center):
                 source, target, options, center, force_global=multiple and options['radius'] is None,
                 collect=bool(options.get("bandpass") or options.get('_symmetry') or multiple),
                 shared_levels=levels)
+        overlap = stats.get("fit_score", stats["score"])
+        if options.get("radius") is not None and (not isfinite(overlap) or overlap <= 0):
+            raise UserError("No positive density overlap in the CoFR region. Bring the inputs closer "
+                            "or use a global search instead of radius_refine. Inputs unchanged.")
         stats.update(crop_stats)
         return pose, stats
     except _ShapeEmptyMapSearch:
@@ -5072,6 +5634,8 @@ def _fit_shape_original_map_search(source, target, options, center, force_global
             _shape_map_status(source.model.session.logger,
                               f"Shape alignment: map {objective} at {blur:.3g} A ({len(candidates)} starts)...")
             seed_options = dict(fine_seeds=fine_seeds) if fine_seeds and blur == levels[-1] else {}
+            if options.get("scout"):
+                seed_options["scout"] = True
             results, points = _refine_density_grids(source.grid(blur), target.grid(blur), candidates,
                                                    options["max_points"], objective, **seed_options)
             ranked = []
@@ -5347,6 +5911,8 @@ def _shape_align_help(session):
         ("symmetry C6 / h,rise,twist", "Fit one seed, check implied clashes, then expand; default axis: map Z."),
         ("resolution A / objective density|gradient", "Final scale: automatic; objective: density."),
         ("confidence auto|off|plddt", "Weight AlphaFold confidence automatically, disable, or force B-factor pLDDT."),
+        ("backend auto|cpu|metal", "Automatic selection calibrates once per system. CPU is the fallback."),
+        ("shapealign status / shapealign calibrate", "Show backend choices or rerun the performance test."),
         ("workers 0|N / color_fit true", "CPUs: 0 automatic, 1 serial; or color atoms by local density agreement."),
     )
     description = ("Rigidly fit models/maps; copy true fits a model copy. "
@@ -5386,7 +5952,7 @@ def shape_align(session, moving=None, to=None, resolution=None, max_points=12000
                 tiled=False, bandpass=False, map_resolution=None, tile_size=None,
                 copies=1, max_overlap=.1, overlap_distance=4., score_fraction=.8,
                 symmetry=None, symmetry_center=None, symmetry_axis=None, refine_copies=False,
-                gradient_retry=None, retry_cutoff=None):
+                gradient_retry=None, retry_cutoff=None, backend="auto"):
     """Align independent inputs globally, regionally, or by local refinement.
 
     radius_search globally searches a reference-map CoFR sphere, keeping the
@@ -5407,6 +5973,8 @@ def shape_align(session, moving=None, to=None, resolution=None, max_points=12000
     if moving is None or to is None:
         raise UserError("Specify both moving and reference inputs: shapealign <moving-spec> to <reference-spec>. "
                         "Type shapealign help for options.")
+    if backend not in ('auto', 'cpu', 'metal'):
+        raise UserError('backend must be auto, cpu, or metal.')
     sources, targets = _shape_input_items(moving), _shape_input_items(to)
     if not sources or len(targets) != 1:
         raise UserError("Specify moving atomic models/maps and exactly one reference model or map.")
@@ -5494,9 +6062,12 @@ def shape_align(session, moving=None, to=None, resolution=None, max_points=12000
     if all(atoms is not None for _, atoms in [*sources, *targets]):
         from chimerax.atomic import concatenate
 
-        with _ShapeUI(session):
-            return _shape_align_atomic_models(session, concatenate([selected for _, selected in sources]),
-                                              targets[0][1], workers=workers, **atomic_options)
+        with _ShapeUI(session), _ShapeMapWorkers(session, workers) as execution:
+            _shape_configure(execution, backend)
+            result = _shape_align_atomic_models(session, concatenate([selected for _, selected in sources]),
+                                                targets[0][1], workers=workers, **atomic_options)
+            _shape_report(execution, result if isinstance(result, list) else [result])
+            return result
     map_options = dict(atomic_options, tiled=tiled, bandpass=bandpass,
                        map_resolution=map_resolution if regional_search else None, tile_size=tile_size,
                        copies=copies, max_overlap=max_overlap, overlap_distance=overlap_distance,
@@ -5538,7 +6109,8 @@ def shape_align(session, moving=None, to=None, resolution=None, max_points=12000
     target_input = None
     cache_context = _ShapeBatchCache() if len(sources) > 1 else nullcontext()
     undo_context = session.undo.aggregate("shape align models") if move and len(sources) > 1 else nullcontext()
-    with _ShapeUI(session), cache_context, undo_context as batch, _ShapeMapWorkers(session, workers):
+    with _ShapeUI(session), cache_context, undo_context as batch, _ShapeMapWorkers(session, workers) as execution:
+        _shape_configure(execution, backend)
         try:
             for item in sources:
                 if item[1] is not None and targets[0][1] is not None:
@@ -5558,6 +6130,7 @@ def shape_align(session, moving=None, to=None, resolution=None, max_points=12000
                     action.undo()
                 session.logger.warning("Shape alignment batch failed; earlier changes were undone.")
             raise
+        _shape_report(execution, results)
     return results[0] if len(results) == 1 else results
 
 
@@ -5585,7 +6158,7 @@ def _register_shape_align_command(logger):
                  ("correlation_resolution", FloatArg), ("correlation_window", FloatArg),
                  ("partial", BoolArg), ("fallback_correlation", FloatArg),
                  ("gradient_retry", BoolArg), ("retry_cutoff", FloatArg),
-                 ("workers", IntArg),
+                 ("workers", IntArg), ("backend", EnumOf(("auto", "cpu", "metal"))),
                  ("tiled", BoolArg), ("bandpass", BoolArg), ("map_resolution", FloatArg), ("tile_size", FloatArg),
                  ("copies", IntArg), ("max_overlap", FloatArg), ("overlap_distance", FloatArg),
                  ("score_fraction", FloatArg), ("symmetry", SymmetryArg),
@@ -5596,6 +6169,10 @@ def _register_shape_align_command(logger):
                  ("objective", EnumOf(("density", "gradient")))],
         synopsis="Align models/maps by shape; radius_search searches a map region, radius_refine refines locally",
     ), shape_align, logger=logger)
+    register("shapealign status", CmdDesc(synopsis="Show saved ShapeAlign backend choices and the last fit"),
+             _shape_backend_status, logger=logger)
+    register("shapealign calibrate", CmdDesc(synopsis="Remeasure ShapeAlign performance on this system"),
+             _shape_calibrate, logger=logger)
     register("shapealign help", CmdDesc(synopsis="Show shapealign usage, options, and examples"),
              _shape_align_help, logger=logger)
 
