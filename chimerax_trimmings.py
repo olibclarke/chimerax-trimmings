@@ -7398,19 +7398,157 @@ def _fs__merge_alignment_shards(shards, destination, prefilter, deadline, cancel
         raise ValueError('No candidate alignment shards were produced.')
     _fs_Path(str(destination) + '.dbtype').write_bytes(dbtype)
 
+def _fs__prefilter_command(executable, query, database, output, threads, max_seqs):
+    """Share the complete candidate budget across both parallel schedules."""
+    return [executable, 'ungappedprefilter', str(query) + '_ss', str(database) + '_ss', output, '--threads', threads, '--max-seqs', max_seqs, '--comp-bias-corr', '1', '--comp-bias-corr-scale', '0.15', '--min-ungapped-score', '30', '--sub-mat', 'aa:3di.out,nucl:3di.out', '-c', '0', '--cov-mode', '0', '-e', '1.7976931348623157e+308', '--prefilter-mode', '1']
+
+def _fs__alignment_command(executable, query, database, part, aligned, evalue):
+    return [executable, 'structurealign', query, database, part, aligned, '--threads', '1', '-a', '1', '--alignment-mode', '3', '--alignment-type', '2', '--sort-by-structure-bits', '1', '--comp-bias-corr', '1', '--comp-bias-corr-scale', '0.5', '--sub-mat', 'aa:3di.out,nucl:3di.out', '--min-aln-len', '20', '--exact-tmscore', '1', '-e', evalue, '--compressed', '0']
+
 def _fs__candidate_parallel_alignment(query_db, database, alignment_db, directory, threads, deadline, cancel, progress, executable, max_seqs, evalue):
     """Keep the full prefilter, then independently align target-candidate shards."""
     directory.mkdir()
     prefilter = directory / 'prefilter'
-    _fs__run_foldseek([executable, 'ungappedprefilter', str(query_db) + '_ss', str(database) + '_ss', prefilter, '--threads', threads, '--max-seqs', max_seqs, '--comp-bias-corr', '1', '--comp-bias-corr-scale', '0.15', '--min-ungapped-score', '30', '--sub-mat', 'aa:3di.out,nucl:3di.out', '-c', '0', '--cov-mode', '0', '-e', '1.7976931348623157e+308', '--prefilter-mode', '1'], directory / 'prefilter.log', deadline - _fs_time.monotonic(), cancel, progress)
+    _fs__run_foldseek(_fs__prefilter_command(executable, query_db, database, prefilter, threads, max_seqs), directory / 'prefilter.log', deadline - _fs_time.monotonic(), cancel, progress)
     workers = min(threads, 8)
     jobs, shards = ([], [])
     for worker in range(workers):
         selected, aligned = (directory / f'prefilter-{worker}', directory / f'alignments-{worker}')
         shards.append(aligned)
-        jobs.append([[executable, 'filterdb', prefilter, selected, '--filter-expression', f'$1 % {workers} == {worker}', '--threads', '1'], [executable, 'structurealign', query_db, database, selected, aligned, '--threads', '1', '-a', '1', '--alignment-mode', '3', '--alignment-type', '2', '--sort-by-structure-bits', '1', '--comp-bias-corr', '1', '--comp-bias-corr-scale', '0.5', '--sub-mat', 'aa:3di.out,nucl:3di.out', '--min-aln-len', '20', '--exact-tmscore', '1', '-e', evalue, '--compressed', '0']])
+        jobs.append([[executable, 'filterdb', prefilter, selected, '--filter-expression', f'$1 % {workers} == {worker}', '--threads', '1'], _fs__alignment_command(executable, query_db, database, selected, aligned, evalue)])
     _fs__parallel_scoring(jobs, directory, deadline, cancel, progress)
     _fs__merge_alignment_shards(shards, alignment_db, prefilter, deadline, cancel)
+
+def _fs__check_search_deadline(deadline, cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError('Foldseek search cancelled.')
+    if _fs_time.monotonic() >= deadline:
+        raise TimeoutError('Foldseek search timed out.')
+
+def _fs__read_search_db(path):
+    """Read small, uncompressed Foldseek result databases with one data file."""
+    entries = {}
+    with path.open('rb') as data, _fs_Path(str(path) + '.index').open() as index:
+        size = _fs_os.fstat(data.fileno()).st_size
+        for line in index:
+            key, offset, length = map(int, line.split())
+            if key < 0 or key in entries or offset < 0 or (length < 1) or (offset + length > size):
+                raise ValueError('Invalid Foldseek index.')
+            data.seek(offset)
+            record = data.read(length)
+            if len(record) != length or not record.endswith(b'\x00') or b'\x00' in record[:-1]:
+                raise ValueError('Invalid Foldseek result record.')
+            entries[key] = record[:-1]
+    return entries
+
+def _fs__partition_candidates(prefilter, parts, keys, deadline, cancel):
+    """Stripe full candidate lists in their original order, without filtering."""
+    kind = _fs_Path(str(prefilter) + '.dbtype').read_bytes()
+    if kind != b'\x07\x00\x00\x00':
+        raise ValueError('Unsupported prefilter format.')
+    records = _fs__read_search_db(prefilter)
+    if set(records) != set(keys):
+        raise ValueError('Incomplete prefilter database.')
+    rows = {key: data.splitlines(keepends=True) for key, data in records.items()}
+    if any((not line.endswith(b'\n') or len(line.split()) != 3 for group in rows.values() for line in group)):
+        raise ValueError('Invalid Foldseek prefilter row.')
+    for i, dst in enumerate(parts):
+        _fs__check_search_deadline(deadline, cancel)
+        _fs_Path(str(dst) + '.dbtype').write_bytes(kind)
+        with dst.open('wb') as data, _fs_Path(str(dst) + '.index').open('w') as index:
+            for key, lines in rows.items():
+                offset = data.tell()
+                data.writelines(lines[i::len(parts)])
+                data.write(b'\x00')
+                index.write(f'{key}\t{offset}\t{data.tell() - offset}\n')
+
+def _fs__merge_scored_candidates(outputs, headers, database, deadline, cancel):
+    """Verify each converted row and restore the native score/length/key order."""
+    groups = {k: [] for k in sorted(headers)}
+    seen = set()
+    names = {}
+    for aln, table in outputs:
+        _fs__check_search_deadline(deadline, cancel)
+        data, scores = (_fs__read_search_db(aln), _fs__read_search_db(table))
+        if data.keys() != groups.keys() or scores.keys() != groups.keys():
+            raise ValueError('Missing or unexpected Foldseek query.')
+        for key, records in data.items():
+            _fs__check_search_deadline(deadline, cancel)
+            alignments, converted = (records.splitlines(), scores[key].splitlines())
+            if len(alignments) != len(converted):
+                raise ValueError('Missing or unexpected converted alignments.')
+            for record, text in zip(alignments, converted):
+                row, fields = (record.split(), text.split(b'\t'))
+                if len(row) < 10 or len(fields) != len(_fs_SCREEN_FIELDS):
+                    raise ValueError('Unrecognized Foldseek columns.')
+                target, bits, length = (int(row[0]), int(row[1]), int(row[9]))
+                if fields[0] != headers[key].strip() or int(fields[3]) != bits or int(fields[9]) != length or ((key, target) in seen):
+                    raise ValueError('Converted Foldseek records do not match the alignments.')
+                seen.add((key, target))
+                if names.setdefault(target, fields[1]) != fields[1]:
+                    raise ValueError('Inconsistent Foldseek target identifier.')
+                groups[key].append((-bits, length, target, text))
+    if names:
+        import numpy as np
+        lookup = _fs_Path(str(database) + '.lookup')
+        raw = lookup.read_bytes()
+        ends = np.flatnonzero(np.frombuffer(raw, dtype=np.uint8) == 10)
+        for i, (key, name) in enumerate(names.items()):
+            if i % 1024 == 0:
+                _fs__check_search_deadline(deadline, cancel)
+            if not 0 <= key < len(ends):
+                raise ValueError('Missing target key.')
+            start = int(ends[key - 1]) + 1 if key else 0
+            number, identifier, _ = raw[start:int(ends[key])].split(b'\t', 2)
+            if int(number) != key or identifier != name:
+                raise ValueError('Converted target is out of order.')
+    return b''.join((row[3] + b'\n' for group in groups.values() for row in sorted(group))).decode()
+
+def _fs__fast_search_pass(executable, folder, queries, database, library, manifest, workers, deadline, cancel, progress, max_seqs, evalue):
+    """Score disjoint candidate lists against the complete reference library."""
+    _fs__check_search_deadline(deadline, cancel)
+    start = _fs_time.monotonic()
+    with _fs_tempfile.TemporaryDirectory(prefix='foldfast-') as temporary:
+        work = _fs_Path(temporary)
+        query, pre = (work / 'query', work / 'prefilter')
+
+        def invoke(command):
+            _fs__run_foldseek(command, work / 'log', deadline - _fs_time.monotonic(), cancel, progress)
+        invoke([executable, 'createdb', folder, query, '--threads', min(4, workers), '--chain-name-mode', '0'])
+        headers = _fs__read_search_db(work / 'query_h')
+        if sorted((h.strip().decode() for h in headers.values())) != sorted(queries):
+            raise ValueError('Query names changed in Foldseek.')
+        invoke(_fs__prefilter_command(executable, query, database, pre, workers, max_seqs))
+        parts = [work / f'pre-{i}' for i in range(workers)]
+        _fs__partition_candidates(pre, parts, headers, deadline, cancel)
+        jobs, outputs = ([], [])
+        mmap = ['--db-load-mode', '2']
+        for i, part in enumerate(parts):
+            aln, table = (work / f'aln-{i}', work / f'table-{i}')
+            jobs.append([_fs__alignment_command(executable, query, database, part, aln, evalue) + mmap, [executable, 'convertalis', query, database, aln, table, '--threads', '1', '--exact-tmscore', '1', '--compressed', '0', *mmap, '--format-output', ','.join(_fs_SCREEN_FIELDS), '--db-output', 1]])
+            outputs.append((aln, table))
+        _fs__parallel_scoring(jobs, work, deadline, cancel, progress)
+        text = _fs__merge_scored_candidates(outputs, headers, database, deadline, cancel)
+        metadata = _fs_hit_metadata(library, manifest, text, _fs_SCREEN_FIELDS)
+        hits = _fs_parse_hits(text, queries, metadata, _fs_SCREEN_FIELDS)
+        _fs__check_search_deadline(deadline, cancel)
+        return dict(elapsed_seconds=_fs_time.monotonic() - start, pilot=manifest.get('pilot', False), references=_fs_library_reference_count(manifest), queries=queries, hits=hits, catalog=manifest.get('catalog', 'CDD'))
+
+def _fs__fast_database(library, manifest):
+    """Only use the checked, unindexed merged layout shipped with Trimmings."""
+    if manifest.get('schema') != 2 or manifest.get('catalog') != 'merged':
+        return None
+    db = _fs_library_file(library, manifest['database'])
+    lookup = _fs_Path(str(db) + '.lookup')
+    if not lookup.is_file() or not _fs_Path(str(db) + '_ss').is_file() or any((_fs_Path(str(db) + s).exists() for s in ('.idx', '_ss.idx'))):
+        return None
+    try:
+        import numpy
+        if 0 < lookup.stat().st_size <= 64 * 1024 ** 2:
+            return db
+    except (OSError, ImportError):
+        pass
+    return None
 
 def _fs__run_search_pass(query_dir, queries, library, timeout=120, cancel=None, executable='foldseek', threads=_fs_DEFAULT_THREADS, progress=None, manifest=None, max_seqs=1000, evalue=10, candidate_parallel=True):
     library = _fs_Path(library).resolve()
@@ -7541,10 +7679,14 @@ def _fs_guided_windows(queries, guidance):
             windows[f'guided{len(windows)}'] = (root, first, last)
     return windows if useful else {}
 
-def _fs_run_search(query_dir, queries, library, timeout=120, cancel=None, executable='foldseek', threads=_fs_DEFAULT_THREADS, progress=None, guidance=None, candidate_parallel=True):
+def _fs_run_search(query_dir, queries, library, timeout=120, cancel=None, executable='foldseek', threads=_fs_DEFAULT_THREADS, progress=None, guidance=None, candidate_parallel=True, fast=True):
     """Revisit unassigned stretches and focus plausible below-cutoff placements."""
     started = _fs_time.monotonic()
     manifest = _fs_json.loads((_fs_Path(library) / 'manifest.json').read_text())
+    if timeout <= 0 or not _fs_math.isfinite(timeout) or threads < 1:
+        raise ValueError('Search timeout and thread count must be positive.')
+    workers = min(threads, _fs_os.cpu_count() or 1)
+    db = _fs__fast_database(library, manifest) if fast and candidate_parallel and (workers > 1) else None
     source_lines = {}
     for identifier, query in queries.items():
         lines = (_fs_Path(query_dir) / (identifier + '.pdb')).read_text().splitlines(keepends=True)
@@ -7583,10 +7725,29 @@ def _fs_run_search(query_dir, queries, library, timeout=120, cancel=None, execut
                 raise TimeoutError('Foldseek search timed out.')
             phase = 'Pfam-guided search' if guided else 'final review' if final_review else 'search'
             message = f'{phase} pass {search_round}, {len(active_queries)} query region(s)'
+            accelerated = db is not None and len(active_queries) <= 64
+            if accelerated:
+                message += f', {workers} CPU workers'
             report = (lambda message=message: progress(message)) if progress is not None else None
             if report is not None:
                 report()
-            result = _fs__run_search_pass(folder, active_queries, library, remaining, cancel, executable, threads, report, manifest, max_seqs=max_seqs, evalue=0.01 if final_review or guided else 10, **{} if candidate_parallel else {'candidate_parallel': False})
+            evalue = 0.01 if final_review or guided else 10
+            result = None
+            if accelerated:
+                try:
+                    result = _fs__fast_search_pass(executable, folder, active_queries, db, library, manifest, workers, started + timeout, cancel, report, max_seqs, evalue)
+                except (TimeoutError, InterruptedError):
+                    raise
+                except (OSError, ValueError, RuntimeError, ImportError) as error:
+                    import warnings
+                    db = None
+                    warnings.warn(f'Using standard Foldseek scoring for this search. {error}')
+                    if progress is not None:
+                        report = lambda: progress('retrying with standard Foldseek scoring')
+                        report()
+            if result is None:
+                _fs__check_search_deadline(started + timeout, cancel)
+                result = _fs__run_search_pass(folder, active_queries, library, timeout - (_fs_time.monotonic() - started), cancel, executable, min(workers, 4) if fast else threads, report, manifest, max_seqs=max_seqs, evalue=evalue, **{} if candidate_parallel else {'candidate_parallel': False})
             for identifier, window in windows.items():
                 if not guided:
                     tested.add((*window, max_seqs))
@@ -10731,7 +10892,41 @@ def _foldseek_annotation_identity(hit):
     return result
 
 
-def _foldseek_search_entries(entries, library, module, timeout, cancel, executable, progress=None, pfam_results=None):
+from functools import lru_cache as _domain_lru_cache
+
+
+@_domain_lru_cache(maxsize=1)
+def _foldseek_performance_cores():
+    """Read the fastest CPU cluster once on macOS, including Apple Silicon."""
+    import subprocess
+    import sys
+
+    if sys.platform == "darwin":
+        try:
+            value = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                stderr=subprocess.DEVNULL, timeout=1)
+            count = int(value)
+            if count > 0:
+                return count
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _foldseek_worker_count(workers):
+    """Recheck the process CPU budget for every fresh search."""
+    available = _shape_available_cpus()
+    if workers is not None:
+        return min(available, workers or 4)
+    performance = _foldseek_performance_cores()
+    # Leave a CPU for the UI when fast cores cannot be distinguished.
+    budget = performance or (available - 1 if available > 2 else available)
+    # Each worker launches a Foldseek process with its own independent buffers.
+    return min(available, budget, 32)
+
+
+def _foldseek_search_entries(entries, library, module, timeout, cancel, executable, progress=None, pfam_results=None, workers=None):
     from pathlib import Path
     import tempfile
 
@@ -10754,7 +10949,10 @@ def _foldseek_search_entries(entries, library, module, timeout, cancel, executab
                     guidance[identifier] = [(h["start"], h["end"]) for h in pfam_results[entry["sequence"]]
                                             if not _sequence_feature_kind(h) and not h.get("tentative") and not h["outcompeted"]]
         options = {"guidance": guidance} if pfam_results is not None else {}
-        result = module.run_search(directory, queries, library, timeout, cancel, executable, 4, progress, **options)
+        if workers == 0:
+            options["fast"] = False
+        count = _foldseek_worker_count(workers)
+        result = module.run_search(directory, queries, library, timeout, cancel, executable, count, progress, **options)
     if progress is not None:
         progress("preparing domain annotations")
     for match in module.select_matches(result["hits"]):
@@ -10805,7 +11003,7 @@ def _foldseek_search_entries(entries, library, module, timeout, cancel, executab
 
 
 def _annotate_foldseek(session, atoms, library, regions, color, refresh, timeout, wait, gui, pfam_guided=False, deduplicate=True,
-                       pfam_backend="auto", pfam_database=None, feature_options=None):
+                       pfam_backend="auto", pfam_database=None, feature_options=None, workers=None):
     from hashlib import sha256
     import json
     from pathlib import Path
@@ -10840,7 +11038,7 @@ def _annotate_foldseek(session, atoms, library, regions, color, refresh, timeout
             return _install_domain_library_then_search(session, atoms, library, dict(
                 regions=regions, color=color, refresh=refresh, timeout=timeout, wait=wait, gui=gui,
                 pfam_guided=pfam_guided, deduplicate=deduplicate, pfam_backend=pfam_backend,
-                pfam_database=pfam_database, feature_options=feature_options))
+                pfam_database=pfam_database, feature_options=feature_options, workers=workers))
         manifest_text = (library / "manifest.json").read_text()
         manifest = json.loads(manifest_text)
         guidance_backend = _pfam_backend(pfam_backend, pfam_database, library) if pfam_guided else None
@@ -10970,7 +11168,7 @@ def _annotate_foldseek(session, atoms, library, regions, color, refresh, timeout
             if missing:
                 remaining = timeout - (monotonic() - started)
                 results, result = _foldseek_search_entries(missing, library, module, remaining, cancel, executable, progress,
-                                                           pfam_results=pfam_results)
+                                                           pfam_results=pfam_results, workers=workers)
             else:
                 results, result = {}, {}
             result.update(pfam_results=pfam_results, guidance_error=guidance_error, guidance_note=guidance_note,
@@ -11089,7 +11287,7 @@ def annotate_domains(session, atoms, color=True, include_overlaps=False,
                      include_tentative=None, pfam_guided=False, deduplicate=True,
                      pfam_backend="auto", pfam_database=None,
                      prosite_profiles=False, prosite_common=False, prosite_database=None, features=True,
-                     results=None, python=None):
+                     results=None, python=None, workers=None):
     """Look up InterPro matches or search Pfam, and annotate only requested residues."""
     from math import isfinite
     from threading import Event, Thread
@@ -11100,6 +11298,9 @@ def annotate_domains(session, atoms, color=True, include_overlaps=False,
         timeout = 1200 if source == "tmsegments" else 600
     if not isfinite(timeout) or timeout <= 0:
         raise UserError("timeout must be finite and greater than zero (seconds).")
+    if workers is not None and (source != "foldseek" or isinstance(workers, bool)
+                                or not isinstance(workers, int) or workers < 0):
+        raise UserError("workers applies only to source foldseek. Use a positive CPU limit or 0 for standard scoring.")
     if source not in ("pfam", "interpro", "foldseek", "features", "tmsegments"):
         raise UserError("source must be pfam, interpro, foldseek, features, or tmsegments.")
     if (results is not None or python is not None) and source != "tmsegments":
@@ -11135,7 +11336,7 @@ def annotate_domains(session, atoms, color=True, include_overlaps=False,
                                           prosite_profiles, prosite_common, prosite_database)
     if source == "foldseek":
         return _annotate_foldseek(session, atoms, library, regions, color, refresh, timeout, wait, gui, pfam_guided, deduplicate,
-                                  pfam_backend, pfam_database,
+                                  pfam_backend, pfam_database, workers=workers,
                                   feature_options=({"database": prosite_database, "common": prosite_common,
                                                     "profiles": prosite_profiles, "refresh": False} if features else None))
     if pfam_guided or not deduplicate:
@@ -11840,7 +12041,7 @@ def register_command(logger):
             ("gui", BoolArg),
             ("source", EnumOf(("pfam", "interpro", "foldseek", "features", "tmsegments"))),
             ("library", StringArg), ("regions", StringArg),
-            ("pfam_guided", BoolArg), ("deduplicate", BoolArg),
+            ("pfam_guided", BoolArg), ("deduplicate", BoolArg), ("workers", IntArg),
             ("pfam_backend", EnumOf(("auto", "local", "online"))), ("pfam_database", StringArg),
             ("features", BoolArg), ("prosite_profiles", BoolArg), ("prosite_common", BoolArg), ("prosite_database", StringArg),
             ("results", OpenFileNameArg), ("python", OpenFileNameArg),

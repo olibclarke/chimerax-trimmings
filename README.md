@@ -38,6 +38,11 @@ The ECOD/CDD library (~676 MB) downloads and installs automatically on first use
 with status-bar progress. The search starts when ready. Use `domains cancel` to
 stop; rerun to resume.
 
+Foldseek automatically chooses a CPU worker count for the merged ECOD/CDD
+library. It uses the performance-core count on Apple Silicon when available.
+Use `workers 4` to set a limit or `workers 0` for the previous schedule.
+Add `refresh true` to bypass cached results.
+
 ## Companion Script
 
 The Python script registers:
