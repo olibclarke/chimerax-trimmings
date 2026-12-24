@@ -7,6 +7,7 @@ This repository contains:
 
 - `chimerax_trimmings.txt`: Startup commands, aliases, keybindings, and Shortcut buttonpanel setup.
 - `chimerax_trimmings.py`: Companion ChimeraX Python commands, including sequence-independent shape alignment. See [SHAPE_ALIGN.md](SHAPE_ALIGN.md).
+- [slabview.py](slabview.py) adds [live slab averages](#live-slab-averages) with optional mask contours.
 - `ligand_search.py` and `ligand_chebi.py`: Companion GUI for screening CCD ligands and ChEBI metabolites against an isolated density blob. Keep both beside the main Python script. See [LIGAND_SEARCH.md](LIGAND_SEARCH.md).
 - `map_salami.py`: Experimental script that , if invoked via runscript, adds a command `map_salami`, which automates the generation of section-by-section map/model density fit figures (can run as `map_salami model #1 selection /A:100-220 map #2 zone 2 patches 3 movie true movie_resolution 1080p segment_size 40 image_height 2000 output_dir ~/Desktop/map_salami_panels`, everything except for map & model is optional; patches controls `MaxComponents` of surface, defaults to `None`; `movie_resolution` can be either 4k or 1080p, defaults to 1080p; `zone` is the surface zone clipping offset, defaults to 2 Å; `segment_size` is the residue range chunk to use, defaults to 40 but will expand to include entire helix/strand or short terminal segments if needed.)
 - Caveat - I have re-organized, updated, and translated from the original `chimera-trimmings` with the help of an LLM (Codex). I have tried to carefully check for errors and unexpected behaviors, and inspect each ChimeraX command invoked, but if you notice anything broken or unexpected, please let me know and I will do my best to fix it.
@@ -43,6 +44,41 @@ library. It uses the performance-core count on Apple Silicon when available.
 Use `workers 4` to set a limit or `workers 0` for the previous schedule.
 Add `refresh true` to bypass cached results.
 
+## Live slab averages
+
+Keep [slabview.py](slabview.py) beside `chimerax_trimmings.py`. Trimmings loads
+it automatically. Open a density map (`#1`) and optionally a refinement mask
+(`#2`) and FSC mask (`#3`). The masks can be hidden in 3D.
+
+```chimerax
+slabview #1 mask #2 fsc #3
+```
+
+The side dock stacks two square views, XY above XZ. Both follow the main
+camera, cut through the rotation center and share a scale. XY matches the
+central square of the main view at the pivot depth. Use `center cofr` to
+keep an off-center pivot in the middle of both panels. Uncheck **Link zoom**
+or specify `width` in Å to set a separate scale.
+
+- **Drag or swipe with two fingers** on either slab to rotate all three views.
+  Twist or drag near an edge to roll. Pinch to zoom. Trackpad gestures use
+  ChimeraX’s multitouch settings.
+- **Scroll the mouse wheel or Shift-swipe** to move one slab. Triangles mark
+  where the other slab crosses. **Reset offsets** returns both to the pivot.
+- **Mask** (cyan) and **FSC** (orange) toggle the 0.5 contours of the averaged
+  masks. Density stays unmasked. Only density is smoothed (default σ = 1.4 Å).
+
+`backend auto` uses Metal for slab sampling on native Apple Silicon builds
+and falls back to CPU. The panel shows the active backend. Metal keeps an
+extra float32 copy of each volume in memory. Use `backend cpu` to avoid that
+copy. Sampling stays the same during and after rotation.
+
+```chimerax
+slabview #1
+slabview #1 mask #2 center mask thickness 12 sigma 1.4 width 250 backend cpu
+slabview stop
+```
+
 ## Companion Script
 
 The Python script registers:
@@ -63,6 +99,7 @@ The Python script registers:
 - `hydrophobicpatches`
 - `patchbrowser`
 - `shapealign`
+- `slabview` and `slabview stop`
 - `ligandsearch`
 - `ligandsearch stop`
 - `domains`

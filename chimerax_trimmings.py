@@ -12012,6 +12012,15 @@ def register_command(logger):
 
     _register_shape_align_command(logger)
 
+    # Keep the viewer usable as a standalone runscript as well. Older installs
+    # containing just the main script can still register all other commands.
+    if '__file__' in globals():
+        from pathlib import Path
+        from runpy import run_path
+        viewer = Path(__file__).resolve().with_name('slabview.py')
+        if viewer.is_file():
+            run_path(str(viewer))['register_command'](logger)
+
     from chimerax.map import MapArg
     register('ligandsearch', CmdDesc(optional=[('map_model', MapArg)], keyword=[
         ('resolution', FloatArg), ('top', IntArg),
